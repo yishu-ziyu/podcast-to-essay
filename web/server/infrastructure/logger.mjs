@@ -1,4 +1,4 @@
-const SECRET_ENV = ['STEP_API_KEY', 'ACCESS_PASSWORD', 'ANTHROPIC_AUTH_TOKEN'];
+const SECRET_ENV = ['MINIMAX_API_KEY', 'STEP_API_KEY', 'ACCESS_PASSWORD', 'ANTHROPIC_AUTH_TOKEN'];
 
 export function redact(value, env = process.env) {
   let text = typeof value === 'string' ? value : JSON.stringify(value ?? '');

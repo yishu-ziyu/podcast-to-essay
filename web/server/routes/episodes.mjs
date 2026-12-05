@@ -156,7 +156,11 @@ export async function handleEpisodes(req, res, ctx) {
 
   if (method === 'POST' && parts[3] === 'transcribe') {
     if (!ctx.episodes.exists(slug)) return sendJSON(res, 404, { error: 'episode not found' });
-    if (!process.env.STEP_API_KEY && !process.env.ANTHROPIC_AUTH_TOKEN) {
+    const explicitAsr = (process.env.ASR_PROVIDER || '').trim().toLowerCase();
+    const hasMinimax = Boolean((process.env.MINIMAX_API_KEY || '').trim());
+    const hasStep = Boolean((process.env.STEP_API_KEY || process.env.ANTHROPIC_AUTH_TOKEN || '').trim());
+    const asrReady = explicitAsr === 'minimax' ? hasMinimax : explicitAsr === 'stepfun' ? hasStep : (hasMinimax || hasStep);
+    if (!asrReady) {
       return sendFailure(res, 409, makeError({
         code: 'transcription_auth_failed',
         userMessage: '还没有配置转录服务，暂时不能转录。',
