@@ -1,5 +1,7 @@
 const DEFAULT_BASE_URL = 'https://api.stepfun.com/step_plan/v1';
 const DEFAULT_MODEL = 'step-3.7-flash';
+const DEFAULT_MINIMAX_ANTHROPIC_BASE_URL = 'https://api.minimaxi.com/anthropic';
+const DEFAULT_MINIMAX_MODEL = 'MiniMax-M3';
 
 const SYSTEM_PROMPT = `你是一位克制、准确的中文特稿编辑。你的任务是把播客逐字稿整理成一篇真正可读的文章，而不是删掉时间戳后原样拼接。
 
@@ -14,11 +16,23 @@ const SYSTEM_PROMPT = `你是一位克制、准确的中文特稿编辑。你的
 - 输出 Markdown 正文，篇幅以完整表达核心内容为准，不追求逐字覆盖。`;
 
 export function articleConfig(env = process.env) {
-  const apiKey = env.STEP_API_KEY || env.ANTHROPIC_AUTH_TOKEN || '';
+  const explicit = (env.ARTICLE_PROVIDER || '').trim().toLowerCase();
+  const minimaxKey = (env.MINIMAX_API_KEY || '').trim();
+  const stepKey = (env.STEP_API_KEY || env.ANTHROPIC_AUTH_TOKEN || '').trim();
+  const useMinimax = explicit === 'minimax' || (!explicit && Boolean(minimaxKey));
+
+  if (useMinimax) {
+    if (!minimaxKey) throw new Error('还没有配置文章整理服务。请先设置 MINIMAX_API_KEY 或 STEP_API_KEY。');
+    const apiBase = (env.MINIMAX_API_BASE || '').trim().replace(/\/$/, '');
+    const baseUrl = (env.MINIMAX_ANTHROPIC_BASE_URL || (apiBase ? `${apiBase}/anthropic` : DEFAULT_MINIMAX_ANTHROPIC_BASE_URL)).replace(/\/$/, '');
+    const model = env.MINIMAX_ARTICLE_MODEL || env.MINIMAX_MODEL || DEFAULT_MINIMAX_MODEL;
+    return { provider: 'minimax-token-plan', protocol: 'anthropic', apiKey: minimaxKey, baseUrl, model };
+  }
+
   const baseUrl = (env.STEP_ARTICLE_BASE_URL || env.STEP_API_BASE || DEFAULT_BASE_URL).replace(/\/$/, '');
   const model = env.STEP_ARTICLE_MODEL || DEFAULT_MODEL;
-  if (!apiKey) throw new Error('还没有配置文章整理服务。请先设置 STEP_API_KEY。');
-  return { apiKey, baseUrl, model };
+  if (!stepKey) throw new Error('还没有配置文章整理服务。请先设置 MINIMAX_API_KEY 或 STEP_API_KEY。');
+  return { provider: 'stepfun-token-plan', protocol: 'openai', apiKey: stepKey, baseUrl, model };
 }
 
 // transcribe.mjs writes one line per ~3-minute chunk: `[HH:MM:SS,mmm] Speaker 0: text`.
@@ -125,35 +139,71 @@ export function articleProviderError(status) {
 
 export async function generateArticle({ title, rawText, env = process.env, fetchImpl = fetch }) {
   const config = articleConfig(env);
-  const response = await fetchImpl(`${config.baseUrl}/chat/completions`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'Authorization': `Bearer ${config.apiKey}`,
-    },
-    body: JSON.stringify({
-      model: config.model,
-      messages: articleMessages(title, rawText),
-      reasoning_effort: 'low',
-      temperature: 0.2,
-      max_tokens: 100_000,
-    }),
-  });
+  const messages = articleMessages(title, rawText);
+  let rawContent = '';
+  let resolvedModel = config.model;
 
-  if (!response.ok) {
-    throw new Error(articleProviderError(response.status));
+  if (config.protocol === 'anthropic') {
+    const [systemMsg, ...restMessages] = messages;
+    const response = await fetchImpl(`${config.baseUrl}/v1/messages`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'anthropic-version': '2023-06-01',
+        'x-api-key': config.apiKey,
+      },
+      body: JSON.stringify({
+        model: config.model,
+        system: systemMsg.content,
+        messages: restMessages,
+        temperature: 0.2,
+        max_tokens: 16_384,
+      }),
+    });
+    if (!response.ok) {
+      throw new Error(articleProviderError(response.status));
+    }
+    const data = await response.json();
+    if (data?.stop_reason === 'max_tokens') throw new Error('文章生成达到长度上限，未写入不完整结果。');
+    rawContent = (Array.isArray(data?.content) ? data.content : [])
+      .filter((block) => block?.type === 'text')
+      .map((block) => String(block.text || ''))
+      .join('');
+    resolvedModel = data?.model || config.model;
+  } else {
+    const response = await fetchImpl(`${config.baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${config.apiKey}`,
+      },
+      body: JSON.stringify({
+        model: config.model,
+        messages,
+        reasoning_effort: 'low',
+        temperature: 0.2,
+        max_tokens: 100_000,
+      }),
+    });
+
+    if (!response.ok) {
+      throw new Error(articleProviderError(response.status));
+    }
+
+    const data = await response.json();
+    const choice = data.choices?.[0];
+    if (choice?.finish_reason === 'length') throw new Error('文章生成达到长度上限，未写入不完整结果。');
+    rawContent = choice?.message?.content || '';
+    resolvedModel = data.model || config.model;
   }
 
-  const data = await response.json();
-  const choice = data.choices?.[0];
-  if (choice?.finish_reason === 'length') throw new Error('文章生成达到长度上限，未写入不完整结果。');
-  const { text: untagged, map } = extractChunkMap(normalizeArticle(choice?.message?.content), transcriptChunks(rawText));
+  const { text: untagged, map } = extractChunkMap(normalizeArticle(rawContent), transcriptChunks(rawText));
   const { text, stats } = validateArticle(untagged, rawText.length);
   return {
     text,
     meta: {
-      provider: 'stepfun-token-plan',
-      model: data.model || config.model,
+      provider: config.provider,
+      model: resolvedModel,
       generatedAt: new Date().toISOString(),
       stats,
       paraMap: validateMap(map, stats.paragraphs),

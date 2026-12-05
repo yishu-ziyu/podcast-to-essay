@@ -59,15 +59,19 @@ export async function checkReady({
 } = {}) {
   const ytdlp = env.YTDLP_BIN || 'yt-dlp';
   const ffmpeg = env.FFMPEG_BIN || 'ffmpeg';
+  const explicitAsr = (env.ASR_PROVIDER || '').trim().toLowerCase();
+  const minimaxKey = Boolean((env.MINIMAX_API_KEY || '').trim());
+  const stepKey = Boolean((env.STEP_API_KEY || env.ANTHROPIC_AUTH_TOKEN || '').trim());
+  const useMinimax = explicitAsr === 'minimax' || (!explicitAsr && minimaxKey);
+  const providerCheck = useMinimax
+    ? { minimax: { ok: minimaxKey, detail: minimaxKey ? 'configured' : 'missing' } }
+    : { stepfun: { ok: stepKey, detail: stepKey ? 'configured' : 'missing' } };
   const checks = {
     data: await checkData(dataRoot),
     disk: await checkDisk(dataRoot, minFreeBytes),
     ytdlp: await checkBin(ytdlp, ['--version']),
     ffmpeg: await checkBin(ffmpeg, ['-version']),
-    stepfun: {
-      ok: Boolean(env.STEP_API_KEY || env.ANTHROPIC_AUTH_TOKEN),
-      detail: (env.STEP_API_KEY || env.ANTHROPIC_AUTH_TOKEN) ? 'configured' : 'missing',
-    },
+    ...providerCheck,
     jobStore: await checkJobStore(jobsDir || path.join(dataRoot, 'jobs')),
   };
   return { ok: Object.values(checks).every((item) => item.ok), checks };

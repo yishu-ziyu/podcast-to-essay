@@ -147,3 +147,39 @@ test('normalizeArticle gives every prose line its own paragraph and keeps quote 
     '## 节\n\n第一段。\n\n第二段。\n\n> 引1\n> 引2\n\n第三段。\n\n第四段。',
   );
 });
+
+test('generateArticle supports MiniMax Token Plan Anthropic endpoint and strips thinking blocks', async () => {
+  const line = '这是一句足够长的整理后正文，用来验证 MiniMax 文章整理链路正常工作。';
+  const content = `## 第一节\n\n{{1}}${line}${line}${line}\n\n## 第二节\n\n{{2}}${line}${line}${line}`;
+  let seenUrl = '';
+  let seenHeaders = null;
+  let seenBody = null;
+  const result = await generateArticle({
+    title: 'MiniMax 测试节目',
+    rawText: `[00:00:00,000] Speaker 0: ${'第一段逐字稿'.repeat(40)}\n[00:03:00,000] Speaker 0: ${'第二段逐字稿'.repeat(40)}`,
+    env: { MINIMAX_API_KEY: 'sk-cp-test' },
+    fetchImpl: async (url, init) => {
+      seenUrl = url;
+      seenHeaders = init.headers;
+      seenBody = JSON.parse(init.body);
+      return {
+        ok: true,
+        json: async () => ({
+          model: 'MiniMax-M3',
+          stop_reason: 'end_turn',
+          content: [
+            { type: 'thinking', thinking: '内部思考不应写入文章' },
+            { type: 'text', text: content },
+          ],
+        }),
+      };
+    },
+  });
+  assert.equal(seenUrl, 'https://api.minimaxi.com/anthropic/v1/messages');
+  assert.equal(seenHeaders['x-api-key'], 'sk-cp-test');
+  assert.equal(seenBody.model, 'MiniMax-M3');
+  assert.equal(result.meta.provider, 'minimax-token-plan');
+  assert.equal(result.meta.model, 'MiniMax-M3');
+  assert.doesNotMatch(result.text, /内部思考/);
+  assert.deepEqual(result.meta.paraMap, [[0, 180], [180, 360]]);
+});

@@ -1,14 +1,37 @@
-// Self-contained StepFun transcription runner. It deliberately writes one
-// durable result per chunk so stopping or restarting never loses finished work.
+// Self-contained ASR transcription runner supporting MiniMax (asr-1.0) and StepFun.
+// It deliberately writes one durable result per chunk so stopping or restarting never loses finished work.
 import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { isNetworkError } from './domain/errors.mjs';
 
 const dir = process.argv[2];
-const key = process.env.STEP_API_KEY || process.env.ANTHROPIC_AUTH_TOKEN;
-const stepBase = process.env.STEP_API_BASE || 'https://api.stepfun.com/step_plan/v1';
-const asrModel = process.env.STEP_ASR_MODEL || 'stepaudio-2.5-asr';
+const ffmpegBin = process.env.FFMPEG_BIN || 'ffmpeg';
+
+function resolveAsrConfig(env = process.env) {
+  const explicit = (env.ASR_PROVIDER || '').trim().toLowerCase();
+  const minimaxKey = (env.MINIMAX_API_KEY || '').trim();
+  const stepKey = (env.STEP_API_KEY || env.ANTHROPIC_AUTH_TOKEN || '').trim();
+  const provider = explicit || (minimaxKey ? 'minimax' : 'stepfun');
+  if (provider === 'minimax') {
+    return {
+      provider: 'minimax',
+      key: minimaxKey,
+      base: (env.MINIMAX_API_BASE || 'https://api.minimaxi.com').replace(/\/$/, ''),
+      model: env.MINIMAX_ASR_MODEL || 'asr-1.0',
+    };
+  }
+  return {
+    provider: 'stepfun',
+    key: stepKey,
+    base: (env.STEP_API_BASE || 'https://api.stepfun.com/step_plan/v1').replace(/\/$/, ''),
+    model: env.STEP_ASR_MODEL || 'stepaudio-2.5-asr',
+  };
+}
+
+const asrConfig = resolveAsrConfig();
+const key = asrConfig.key;
+const asrModel = asrConfig.model;
 
 function run(command, args) {
   return new Promise((resolve, reject) => {
@@ -28,13 +51,43 @@ function timestamp(seconds) {
   return `${h}:${m}:${s},${String(ms % 1000).padStart(3, '0')}`;
 }
 
-async function transcribeChunk(file) {
+async function transcribeChunkMinimax(file) {
   const audio = await fs.readFile(file);
-  const res = await fetch(`${stepBase}/audio/asr/sse`, {
+  const form = new FormData();
+  form.append('model', asrConfig.model);
+  form.append('response_format', 'json');
+  form.append('file', new Blob([audio], { type: 'audio/mpeg' }), path.basename(file));
+  const res = await fetch(`${asrConfig.base}/v1/speech_to_text`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${asrConfig.key}`,
+    },
+    body: form,
+  });
+  if (!res.ok) {
+    if (res.status === 402) throw coded('transcription_quota_exhausted', '转录服务额度已用尽。补充额度后可以从这一段继续。');
+    if (res.status === 401 || res.status === 403) throw coded('transcription_auth_failed', '转录服务授权失效，请检查设置后重试。');
+    throw coded('internal_error', '转录服务暂时没有响应，请稍后重试。', { transient: true });
+  }
+  const data = await res.json();
+  if (data?.base_resp?.status_code && data.base_resp.status_code !== 0) {
+    const code = Number(data.base_resp.status_code);
+    if (code === 1004 || code === 2049) throw coded('transcription_auth_failed', '转录服务授权失效，请检查设置后重试。');
+    if (code === 1008) throw coded('transcription_quota_exhausted', '转录服务额度已用尽。补充额度后可以从这一段继续。');
+    throw coded('internal_error', '转录服务返回错误。', { transient: true });
+  }
+  const text = String(data?.text || '').trim();
+  if (!text) throw coded('internal_error', '转录服务没有返回文字，请重试。');
+  return text;
+}
+
+async function transcribeChunkStepfun(file) {
+  const audio = await fs.readFile(file);
+  const res = await fetch(`${asrConfig.base}/audio/asr/sse`, {
     method: 'POST',
     headers: {
       Accept: 'text/event-stream',
-      Authorization: `Bearer ${key}`,
+      Authorization: `Bearer ${asrConfig.key}`,
       'Content-Type': 'application/json',
     },
     body: JSON.stringify({
@@ -42,7 +95,7 @@ async function transcribeChunk(file) {
         data: audio.toString('base64'),
         input: {
           transcription: {
-            model: asrModel,
+            model: asrConfig.model,
             language: 'zh',
             enable_itn: true,
           },
@@ -71,6 +124,12 @@ async function transcribeChunk(file) {
   }
   if (!text.trim()) throw coded('internal_error', '转录服务没有返回文字，请重试。');
   return text.trim();
+}
+
+async function transcribeChunk(file) {
+  return asrConfig.provider === 'minimax'
+    ? transcribeChunkMinimax(file)
+    : transcribeChunkStepfun(file);
 }
 
 // A long episode is dozens of chunks; one network blip must not fail the whole job.
@@ -111,7 +170,7 @@ async function main() {
   let parts = (await fs.readdir(chunks)).filter((name) => /^chunk_\d+\.mp3$/.test(name)).sort();
   if (!parts.length) {
     console.log('正在切分音轨…');
-    await run('ffmpeg', ['-y', '-i', path.join(dir, source), '-ac', '1', '-ar', '16000', '-c:a', 'libmp3lame', '-b:a', '64k', '-f', 'segment', '-segment_time', '180', '-reset_timestamps', '1', path.join(chunks, 'chunk_%03d.mp3')]);
+    await run(ffmpegBin, ['-y', '-i', path.join(dir, source), '-ac', '1', '-ar', '16000', '-c:a', 'libmp3lame', '-b:a', '64k', '-f', 'segment', '-segment_time', '180', '-reset_timestamps', '1', path.join(chunks, 'chunk_%03d.mp3')]);
     parts = (await fs.readdir(chunks)).filter((name) => /^chunk_\d+\.mp3$/.test(name)).sort();
   }
   const rows = [];
@@ -133,7 +192,7 @@ async function main() {
   const srt = rows.map(({ start, text }, i) => `${i + 1}\n${timestamp(start)} --> ${timestamp(start + 180)}\n${text}`).join('\n\n');
   await fs.writeFile(path.join(dir, 'asr_raw.txt'), raw + '\n', 'utf8');
   await fs.writeFile(path.join(dir, 'asr_raw.srt'), srt + '\n', 'utf8');
-  await fs.writeFile(path.join(dir, 'asr-meta.json'), JSON.stringify({ model: asrModel }), 'utf8');
+  await fs.writeFile(path.join(dir, 'asr-meta.json'), JSON.stringify({ provider: asrConfig.provider, model: asrModel }), 'utf8');
   console.log('✅ 转录完成');
 }
 

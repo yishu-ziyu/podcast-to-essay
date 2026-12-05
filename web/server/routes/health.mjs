@@ -14,15 +14,17 @@ export async function handleHealth(req, res, ctx) {
   const viewer = ctx.access.viewer(req, res);
   let article = null;
   try {
-    const { model } = articleConfig();
-    article = { provider: 'stepfun-token-plan', model };
+    const { provider, model } = articleConfig();
+    article = { provider, model };
   } catch { /* article engine is optional for the session probe */ }
+  const explicitAsr = (process.env.ASR_PROVIDER || '').trim().toLowerCase();
+  const engine = explicitAsr || (process.env.MINIMAX_API_KEY ? 'minimax' : 'stepfun');
   return sendJSON(res, 200, {
     ok: true,
     locked: false,
     owner: viewer.owner,
     guest: { limits: ctx.quota.limits, left: ctx.quota.left(ctx.access.quotaKey(viewer)) },
-    engine: 'stepfun',
+    engine,
     article,
   });
 }

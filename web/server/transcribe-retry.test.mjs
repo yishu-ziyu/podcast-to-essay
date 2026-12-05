@@ -31,10 +31,10 @@ async function episodeDir() {
   return dir;
 }
 
-function runTranscribe(dir, port) {
+function runTranscribe(dir, port, extraEnv = {}) {
   return new Promise((resolve) => {
     const child = spawn(process.execPath, [path.join(__dirname, 'transcribe.mjs'), dir], {
-      env: { ...process.env, STEP_API_KEY: 'test', STEP_API_BASE: `http://127.0.0.1:${port}` },
+      env: { ...process.env, MINIMAX_API_KEY: '', ASR_PROVIDER: 'stepfun', STEP_API_KEY: 'test', STEP_API_BASE: `http://127.0.0.1:${port}`, ...extraEnv },
     });
     let out = '';
     child.stdout.on('data', (d) => { out += d; });
@@ -63,4 +63,38 @@ test('一直连不上时给出人话提示，不暴露 fetch failed', async (t) 
   assert.equal(calls(), 3, '重试两次后停止');
   assert.match(out, /连不上转录服务/);
   assert.doesNotMatch(out.split('\n').find((line) => line.startsWith('@@error')) || '', /fetch failed/);
+});
+
+test('MiniMax asr-1.0 走 /v1/speech_to_text multipart 并正确落盘逐字稿与元数据', async (t) => {
+  let seenUrl = '';
+  let seenAuth = '';
+  let seenBody = '';
+  const server = http.createServer((req, res) => {
+    seenUrl = req.url || '';
+    seenAuth = req.headers.authorization || '';
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      seenBody = Buffer.concat(chunks).toString('utf8');
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ text: '这是 MiniMax 识别出的文字。', duration: 3.2 }));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const dir = await episodeDir();
+  t.after(async () => { server.close(); await fsp.rm(dir, { recursive: true, force: true }); });
+
+  const { code, out } = await runTranscribe(dir, server.address().port, {
+    ASR_PROVIDER: 'minimax',
+    MINIMAX_API_KEY: 'sk-cp-test-key',
+    MINIMAX_API_BASE: `http://127.0.0.1:${server.address().port}`,
+    STEP_API_KEY: '',
+  });
+  assert.equal(code, 0, out);
+  assert.equal(seenUrl, '/v1/speech_to_text');
+  assert.equal(seenAuth, 'Bearer sk-cp-test-key');
+  assert.match(seenBody, /name="model"[\s\S]*asr-1\.0/);
+  assert.match(seenBody, /filename="chunk_000\.mp3"/);
+  assert.match(await fsp.readFile(path.join(dir, 'asr_raw.txt'), 'utf8'), /这是 MiniMax 识别出的文字。/);
+  assert.deepEqual(JSON.parse(await fsp.readFile(path.join(dir, 'asr-meta.json'), 'utf8')), { provider: 'minimax', model: 'asr-1.0' });
 });
