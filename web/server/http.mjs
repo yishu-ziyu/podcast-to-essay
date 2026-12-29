@@ -42,10 +42,12 @@ export function readBody(req) {
     let data = '';
     let seen = 0;
     req.on('data', (chunk) => {
+      if (seen > MAX_JSON_BYTES) return;
       seen += chunk.length;
       if (seen > MAX_JSON_BYTES) {
         reject(Object.assign(new Error('request body too large'), { status: 413 }));
-        req.destroy();
+        data = '';
+        req.resume();
         return;
       }
       data += chunk;

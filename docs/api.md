@@ -20,7 +20,7 @@
 | POST | `/episodes` | `{ slug }` 新建空条目（本地文件上传前用）；扣导入额度 |
 | PATCH | `/episodes/:slug` | `{ title }` 改标题 |
 | DELETE | `/episodes/:slug` | 仅所有者；删除 `raw/<slug>/` 与 `cleaned/<slug>.md` |
-| POST | `/episodes/:slug/audio` | 上传原始字节；头 `x-filename: source.<ext>`，原名放 `x-original-name`（URL 编码）。转录进行中返回 409；替换音轨会清掉旧初稿 |
+| POST | `/episodes/:slug/audio` | 上传原始字节；头 `x-filename: source.<ext>`，原名放 `x-original-name`（URL 编码）。转录或上传进行中返回 409。上传超限返回 413 并保留原件和初稿，成功替换后清理旧初稿 |
 | GET | `/episodes/:slug/transcript?type=raw\|srt\|cleaned` | 读初稿 / 分段稿 / 文章原文 |
 | POST | `/episodes/:slug/transcribe` | 开始转录，返回任务 |
 | POST | `/episodes/:slug/transcription/pause` · `/resume` | 暂停 / 继续转录 |
