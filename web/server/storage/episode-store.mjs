@@ -52,11 +52,11 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
     return duration ? { duration } : {};
   }
 
-  async function clearSourceFiles(episodeDir) {
+  async function clearSourceFiles(episodeDir, keep) {
     let files = [];
     try { files = await fsp.readdir(episodeDir); } catch { return; }
     for (const name of files) {
-      if (/^source\.[A-Za-z0-9]+$/.test(name)) await fsp.rm(path.join(episodeDir, name), { force: true });
+      if (name !== keep && /^source\.[A-Za-z0-9]+$/.test(name)) await fsp.rm(path.join(episodeDir, name), { force: true });
     }
   }
 
@@ -210,7 +210,18 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
     await fsp.rm(path.join(cleaned, `${slug}.md`), { force: true });
   }
 
-  async function saveAudio(slug, { filename, originalName, stream, maxBytes, blocked }) {
+  const uploads = new Set();
+  async function saveAudio(slug, options) {
+    if (uploads.has(slug)) {
+      options.stream.resume();
+      throw Object.assign(new Error('正在上传，请稍后再试'), { status: 409 });
+    }
+    uploads.add(slug);
+    try { return await replaceAudio(slug, options); }
+    finally { uploads.delete(slug); }
+  }
+
+  async function replaceAudio(slug, { filename, originalName, stream, maxBytes, blocked }) {
     const episodeDir = dir(slug);
     const ext = path.extname(filename).toLowerCase();
     if (blocked(ext)) {
@@ -218,11 +229,17 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
       err.status = 400;
       throw err;
     }
-    const previous = await readMeta(episodeDir);
-    await clearSourceFiles(episodeDir);
-    await clearTranscriptFiles(episodeDir);
     const dest = path.join(episodeDir, `source${ext || '.bin'}`);
-    await writeLimited(stream, dest, maxBytes);
+    const staged = path.join(episodeDir, `.upload-${randomUUID()}`);
+    try {
+      await writeLimited(stream, staged, maxBytes);
+      await fsp.rename(staged, dest);
+    } finally {
+      await fsp.rm(staged, { force: true });
+    }
+    const previous = await readMeta(episodeDir);
+    await clearSourceFiles(episodeDir, path.basename(dest));
+    await clearTranscriptFiles(episodeDir);
     await writeMeta(episodeDir, {
       originalName: originalName || path.basename(filename),
       url: null,
@@ -352,26 +369,20 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
   };
 }
 
-function writeLimited(stream, dest, maxBytes) {
-  return new Promise((resolve, reject) => {
-    const ws = fs.createWriteStream(dest);
+async function writeLimited(stream, dest, maxBytes) {
+  const file = await fsp.open(dest, 'wx');
+  try {
     let seen = 0;
-    let failed = false;
-    const fail = (err) => {
-      if (failed) return;
-      failed = true;
-      stream.unpipe(ws);
-      ws.destroy();
-      stream.destroy?.();
-      fsp.rm(dest, { force: true }).finally(() => reject(err));
-    };
-    stream.on('data', (chunk) => {
+    // Leave the HTTP socket alive so the client can read the 413 response.
+    for await (const chunk of stream.iterator({ destroyOnReturn: false })) {
       seen += chunk.length;
-      if (seen > maxBytes) fail(Object.assign(new Error('文件太大'), { code: 'file_too_large' }));
-    });
-    stream.pipe(ws);
-    ws.on('finish', () => { if (!failed) resolve(); });
-    ws.on('error', fail);
-    stream.on('error', fail);
-  });
+      if (seen > maxBytes) throw Object.assign(new Error('文件太大'), { code: 'file_too_large' });
+      await file.writeFile(chunk);
+    }
+  } catch (err) {
+    stream.resume();
+    throw err;
+  } finally {
+    await file.close();
+  }
 }
